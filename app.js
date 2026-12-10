@@ -1,0 +1,1192 @@
+/**
+ * safety-kit-jp offline PWA — UI wiring.
+ *
+ * Privacy: coordinates (geolocation or manual input) never leave the
+ * device for shelter search, and there is no analytics. Same-origin
+ * fetches are the app shell, data/manifest.json, data/pet-status.json
+ * and data/<prefecture code>.json (the forced-refresh button
+ * re-fetches exactly those), kept on the device for offline search.
+ * External requests happen only on explicit button presses:
+ * (1) address geocoding sends the typed address string to CSIS
+ * (CSISシンプルジオコーディング実験を利用, https://geocode.csis.u-tokyo.ac.jp/);
+ * (2) hazard coloring fetches one zoom-17 tile per layer from the
+ * Hazard Map Portal, which reveals the approximate area (tile z/x/y)
+ * but not the exact coordinate. The schematic relative-position
+ * map （模式図） is drawn locally from the search point and hits —
+ * no external map tiles are fetched, so it works offline and the
+ * location never leaves the device. Neither result is stored, and the
+ * service worker neither handles nor caches cross-origin requests.
+ * Only the chosen prefecture and disaster type are remembered
+ * (localStorage); coordinates and addresses are not.
+ */
+import {
+  DATA_CACHE,
+  DISASTER_TYPES,
+  CSIS_GEOCODING_SOURCE_NAME,
+  CSIS_GEOCODING_URL,
+  HAZARD_DISCLAIMER,
+  HAZARD_LAYERS,
+  HAZARD_SOURCE_NAME,
+  landslideNoticeForLayers,
+  hazardLayersFor,
+  HAZARD_TILE_SIZE_PX,
+  PREFECTURES,
+  cacheBustingUrl,
+  dataFreshness,
+  formatDistance,
+  formatSchematicMapText,
+  hazardResultLabel,
+  hazardTilePixelForLatLon,
+  hazardTileUrl,
+  inundationDepthBandForPixel,
+  landslideZoneForPixel,
+  parseCoordinateInput,
+  parseGeocodeResponse,
+  parsePetStatusOverlay,
+  parsePrefectureData,
+  petScopeLabel,
+  petStatusLabel,
+  projectSchematicMap,
+  prefectureForTitle,
+  refreshPlan,
+  searchRecords,
+  validatePrefectureRefresh,
+} from "./logic.js";
+const SHELTERS_ONLY = document.documentElement.dataset.profile === "shelters-only";
+const preferencePrefix = SHELTERS_ONLY ? "safety-kit-shelters" : "safety-kit-jp";
+const PREF_KEY = preferencePrefix + ":prefecture";
+const TYPE_KEY = preferencePrefix + ":disaster-type";
+
+const els = {
+  prefecture: document.getElementById("prefecture"),
+  disasterType: document.getElementById("disaster-type"),
+  petOnly: document.getElementById("pet-only"),
+  petStatus: document.getElementById("pet-status"),
+  lat: document.getElementById("lat"),
+  lon: document.getElementById("lon"),
+  limit: document.getElementById("limit"),
+  loadData: document.getElementById("load-data"),
+  refreshData: document.getElementById("refresh-data"),
+  refreshStatus: document.getElementById("refresh-status"),
+  geolocate: document.getElementById("geolocate"),
+  address: document.getElementById("address"),
+  geocode: document.getElementById("geocode"),
+  geocodeStatus: document.getElementById("geocode-status"),
+  geocodeCandidates: document.getElementById("geocode-candidates"),
+  hazard: document.getElementById("hazard"),
+  hazardStatus: document.getElementById("hazard-status"),
+  hazardResults: document.getElementById("hazard-results"),
+  includeLandslide: document.getElementById("include-landslide"),
+  search: document.getElementById("search"),
+  netStatus: document.getElementById("net-status"),
+  dataStatus: document.getElementById("data-status"),
+  geoStatus: document.getElementById("geo-status"),
+  searchStatus: document.getElementById("search-status"),
+  resultsSummary: document.getElementById("results-summary"),
+  schematicMap: document.getElementById("schematic-map"),
+  schematicMapSvg: document.getElementById("schematic-map-svg"),
+  schematicMapNote: document.getElementById("schematic-map-note"),
+  schematicMapText: document.getElementById("schematic-map-text"),
+  results: document.getElementById("results"),
+  attribution: document.getElementById("attribution"),
+  dataDate: document.getElementById("data-date"),
+};
+
+/** Currently loaded prefecture dataset: { code, prefecture, records, skipped } */
+let loaded = null;
+
+/**
+ * Pet-accompaniment overlay state. "unavailable" (fetch/parse failure,
+ * e.g. offline before it was ever cached) must never break shelter
+ * search: hits then show ペット同行: 不明（取得失敗）, and the
+ * pet-only filter refuses to run instead of passing unfiltered hits.
+ */
+let petData = { state: "loading", records: null, coverage: null };
+
+/**
+ * Options for the two cross-origin fetches (address search, hazard
+ * tiles): never let the browser HTTP cache store the address query
+ * or tile URL, send no referrer, and send no credentials.
+ */
+const EXTERNAL_FETCH_OPTIONS = {
+  cache: "no-store",
+  referrerPolicy: "no-referrer",
+  credentials: "omit",
+};
+
+/**
+ * Stale-result guards. Each async flow captures a generation number
+ * (and its input snapshot); changing a relevant input bumps the
+ * generation and clears the displayed result, so a slow fetch can
+ * never apply results for superseded input, and old results never
+ * sit next to new inputs looking current.
+ */
+let searchGeneration = 0;
+let geocodeGeneration = 0;
+let hazardGeneration = 0;
+
+function clearSchematicMap() {
+  els.schematicMap.hidden = true;
+  els.schematicMapSvg.replaceChildren();
+  els.schematicMapText.replaceChildren();
+  setStatus(els.schematicMapNote, "");
+}
+
+function invalidateSearchResults() {
+  searchGeneration++;
+  if (els.results.childElementCount > 0 || !els.schematicMap.hidden) {
+    els.results.replaceChildren();
+    clearSchematicMap();
+    setStatus(
+      els.resultsSummary,
+      "入力が変わったため、前の検索結果を消しました。検索し直してください。",
+    );
+  }
+}
+
+function invalidateHazardResults() {
+  hazardGeneration++;
+  if (els.hazardResults?.childElementCount > 0) {
+    els.hazardResults.replaceChildren();
+    setStatus(
+      els.hazardStatus,
+      "座標が変わったため、前のハザード着色結果を消しました。確認し直してください（前の結果は新しい座標のものではありません）。",
+    );
+  }
+}
+
+function invalidateGeocodeCandidates() {
+  geocodeGeneration++;
+  if (els.geocodeCandidates.childElementCount > 0) {
+    els.geocodeCandidates.replaceChildren();
+    setStatus(
+      els.geocodeStatus,
+      "住所入力が変わったため、前の候補を消しました。検索し直してください。",
+    );
+  }
+}
+
+function setStatus(el, text, isError = false) {
+  el.textContent = text;
+  el.classList.toggle("error", isError);
+}
+
+function selectedPrefecture() {
+  return PREFECTURES.find((p) => p.code === els.prefecture.value) ?? PREFECTURES[0];
+}
+
+function updateNetStatus() {
+  setStatus(
+    els.netStatus,
+    navigator.onLine
+      ? "オンラインです。使う都道府県のデータを今のうちに読み込んでおくと、オフラインでも検索できます。"
+      : "オフラインです。端末に保存済みの都道府県データで検索できます。",
+  );
+}
+
+function applyManifest(manifest) {
+  if (manifest?.source?.attribution) {
+    els.attribution.textContent = manifest.source.attribution;
+  }
+  const retrievedAt = manifest?.retrievedAt;
+  const counts = manifest?.counts;
+  const dateText =
+    typeof retrievedAt === "string" && retrievedAt !== ""
+      ? retrievedAt.slice(0, 10)
+      : "不明（manifestに取得日がありません）";
+  const countsText =
+    counts && Number.isInteger(counts.emergency) && Number.isInteger(counts.shelter)
+      ? `（指定緊急避難場所 ${counts.emergency.toLocaleString("ja-JP")}件 / 指定避難所 ${counts.shelter.toLocaleString("ja-JP")}件）`
+      : "";
+  // NOTE: manifest and prefecture data are cached independently, so
+  // the manifest date must never be presented as the freshness of
+  // the data actually searched. Freshness is shown from the loaded
+  // prefecture file's own retrievedAt (showLoadedFreshness); until
+  // data is loaded it is unknown.
+  els.dataDate.textContent =
+    `同梱データ manifest の取得日: ${dateText}${countsText}` +
+    "（検索に使う都道府県データの取得日は、データ読み込み後に表示します）";
+}
+
+/** Freshness of the prefecture data actually loaded/searched. */
+function showLoadedFreshness(data) {
+  const freshness = dataFreshness(data?.retrievedAt);
+  if (!freshness) {
+    els.dataDate.textContent =
+      `${data?.prefecture ?? ""}データの取得日: 不明` +
+      "（保存データに取得日が無いか不正なため、新鮮とは表示しません。" +
+      "オンラインで更新すると取得日が記録されます）";
+    return;
+  }
+  els.dataDate.textContent =
+    `${data.prefecture}データの取得日: ${data.retrievedAt.slice(0, 10)}` +
+    `（${freshness.ageDays}日前）` +
+    (freshness.stale
+      ? " ⚠ 30日より前のデータです。指定が変更されている可能性があります。オンラインで更新するか、各市町村の最新情報をご確認ください。"
+      : "");
+}
+
+async function loadManifest() {
+  try {
+    const res = await fetch("data/manifest.json");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    applyManifest(await res.json());
+  } catch {
+    // Fail-closed: keep the static attribution in the HTML and say the
+    // date is unknown instead of inventing one.
+    els.dataDate.textContent =
+      "同梱データの取得日: 不明（manifest.json を読み込めませんでした。オフラインで未保存の可能性があります）";
+  }
+}
+
+function showPetCoverage() {
+  if (petData.state === "ready") {
+    const c = petData.coverage;
+    setStatus(
+      els.petStatus,
+      `ペット同行可否データ: 公式出典のある ${c.records}件を収録（可 ${c.allowed}件 / 不可 ${c.notAllowed}件）。` +
+        "収録がない避難場所は「不明」と表示します。不明は同行不可という意味ではありません。最新の可否・条件は各市町村にご確認ください。",
+    );
+  } else if (petData.state === "unavailable") {
+    setStatus(
+      els.petStatus,
+      "ペット同行可否データを取得できませんでした（オフラインで未保存の可能性があります）。検索結果ではペット同行を「不明」と表示します。不明は同行不可という意味ではありません。",
+      true,
+    );
+  }
+}
+
+/**
+ * Fetch the pet-status overlay, validate it, and only then store it in
+ * Cache Storage explicitly (same validate-before-save rule as the
+ * prefecture data, so a corrupt response cannot overwrite the good
+ * on-device copy). Failure is disclosed and leaves petData
+ * "unavailable"; shelter search itself keeps working.
+ */
+let petLoadPromise = null;
+
+function loadPetData() {
+  // Dedupe concurrent loads (init + search retry share one fetch).
+  if (petLoadPromise) return petLoadPromise;
+  petLoadPromise = loadPetDataOnce().finally(() => {
+    petLoadPromise = null;
+  });
+  return petLoadPromise;
+}
+
+async function loadPetDataOnce() {
+  try {
+    // Bounded: a hung overlay fetch must not block shelter search.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let res;
+    try {
+      res = await fetch("data/pet-status.json", { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const forCache = res.clone();
+    const { records, coverage } = parsePetStatusOverlay(await res.json());
+    if ("caches" in window) {
+      try {
+        const cache = await caches.open(DATA_CACHE);
+        await cache.put("data/pet-status.json", forCache);
+      } catch {
+        // e.g. quota / private mode — the service worker runtime cache
+        // may still hold it; the data is usable for this visit either way.
+      }
+    }
+    petData = { state: "ready", records, coverage };
+  } catch {
+    petData = { state: "unavailable", records: null, coverage: null };
+  }
+  showPetCoverage();
+  return petData;
+}
+
+/**
+ * Fetch one prefecture file, validate it, and only then store it in
+ * Cache Storage explicitly, so offline availability does not depend on
+ * whether the service worker was already controlling this first visit
+ * — and so a corrupt/mismatched response can never overwrite the good
+ * copy already saved on the device. Returns { data, saved }.
+ */
+async function fetchAndCachePrefecture(pref) {
+  const url = `data/${pref.code}.json`;
+  let cache;
+  if ("caches" in window) {
+    try { cache = await caches.open(DATA_CACHE); } catch { /* no storage */ }
+  }
+  if (cache) {
+    try {
+      const saved = await cache.match(url);
+      if (saved) {
+        const data = parsePrefectureData(await saved.json());
+        if (data.prefecture === pref.name && (data.code === undefined || data.code === pref.code)) {
+          return { data: { ...data, code: pref.code }, saved: true };
+        }
+      }
+    } catch { /* a broken old copy may be repaired while online */ }
+  }
+  // New downloads, unlike reading a legacy saved copy, must prove
+  // their region, completeness, and generation together. Bypass any
+  // older worker's SWR before it can cache unvalidated bytes.
+  const token = Date.now().toString(36);
+  const get = (file) => fetch(cacheBustingUrl(file, token), { cache: "no-store" });
+  const [manifestRes, res] = await Promise.all([get("data/manifest.json"), get(url)]);
+  if (!manifestRes.ok || !res.ok) throw new Error("避難所データまたは出典の取得に失敗しました");
+  const manifest = await manifestRes.clone().json();
+  if (typeof manifest?.source?.attribution !== "string" || !manifest.source.attribution.trim()) {
+    throw new Error("manifest.json に出典がありません");
+  }
+  const data = parsePrefectureData(await res.clone().json());
+  validatePrefectureRefresh(manifest, pref, data);
+  let saved = false;
+  if (cache) {
+    try {
+      // Do not replace a good copy added by a simultaneous page/refresh
+      // while the first-load fetch was in flight. Broken old copies can
+      // be fixed with the explicit refresh button.
+      if (!(await cache.match(url))) {
+        await cache.put(url, res);
+        saved = true;
+      }
+      if (!(await cache.match("data/manifest.json"))) {
+        await cache.put("data/manifest.json", manifestRes);
+      }
+    } catch { /* e.g. quota/private mode; disclosed below */ }
+  }
+  return { data, saved };
+}
+
+async function loadPrefectureData() {
+  const pref = selectedPrefecture();
+  if (loaded?.code === pref.code) return loaded;
+  setStatus(els.dataStatus, `${pref.name}のデータを読み込んでいます…`);
+  const { data, saved } = await fetchAndCachePrefecture(pref);
+  loaded = data;
+  showLoadedFreshness(data);
+  const skippedNote = data.skipped > 0 ? `（形式不正のため除外した行: ${data.skipped}件）` : "";
+  setStatus(
+    els.dataStatus,
+    saved
+      ? `${pref.name}: ${data.records.length.toLocaleString("ja-JP")}件を読み込み、端末に保存しました。オフラインでも検索できます。${skippedNote}`
+      : `${pref.name}: ${data.records.length.toLocaleString("ja-JP")}件を読み込みましたが、端末への保存に失敗しました。オフラインでは使えない可能性があります。${skippedNote}`,
+    !saved,
+  );
+  return loaded;
+}
+
+/** Explicit data refresh; the versioned service worker owns the app shell. */
+async function onForceRefresh() {
+  if (!navigator.onLine) {
+    setStatus(
+      els.refreshStatus,
+      "オフラインのため更新できません。端末に保存済みのデータはそのまま使えます。通信できる場所で再度お試しください。",
+      true,
+    );
+    return;
+  }
+  const pref = selectedPrefecture();
+  els.refreshData.disabled = true;
+  setStatus(els.refreshStatus, `${pref.name}のデータを更新しています…`);
+  try {
+    // Best-effort service-worker update check; a failure here does not
+    // block refreshing the data, but it is disclosed.
+    let swNote = "（アプリ本体の更新は別管理です）";
+    if ("serviceWorker" in navigator) {
+      try {
+        const registration = await navigator.serviceWorker.getRegistration();
+        if (registration) {
+          await registration.update();
+          if (registration.waiting) {
+            swNote =
+              "（アプリ本体の新しい版が待機中です。ページを再読み込みすると有効になります）";
+          } else if (registration.installing) {
+            // update() can resolve before the installer rejects corrupt files.
+            // Do not promise that a reload activates this candidate yet.
+            swNote =
+              "（アプリ本体の新しい版を検証中です。検証が完了するまでは現在の版を使います）";
+          }
+        }
+      } catch {
+        swNote = "（Service Workerの更新確認は失敗しました）";
+      }
+    }
+    const plan = refreshPlan(pref.code);
+    // Unique query per refresh: even if an old service worker that
+    // predates the cache:"reload" bypass still controls this page, it
+    // cannot answer these from its stale cache (see cacheBustingUrl).
+    // Responses are stored below under their canonical URLs.
+    const refreshToken = Date.now().toString(36);
+    const fetchFresh = async (url) => {
+      const res = await fetch(cacheBustingUrl(url, refreshToken), {
+        cache: "reload",
+      });
+      if (!res.ok) throw new Error(`${url} の取得に失敗しました（HTTP ${res.status}）`);
+      return res;
+    };
+    // Fetch and validate everything before touching any cache.
+    const manifestRes = await fetchFresh(plan.manifest);
+    const manifest = await manifestRes.clone().json();
+    if (
+      typeof manifest?.source?.attribution !== "string" ||
+      manifest.source.attribution === "" ||
+      typeof manifest?.retrievedAt !== "string" ||
+      manifest.retrievedAt === ""
+    ) {
+      throw new Error("manifest.json に出典または取得日がありません");
+    }
+    const prefRes = await fetchFresh(plan.prefecture);
+    const parsedPrefecture = parsePrefectureData(await prefRes.clone().json());
+    validatePrefectureRefresh(manifest, pref, parsedPrefecture);
+    const { prefecture, records, skipped, retrievedAt } = parsedPrefecture;
+    // Pet overlay: refresh it too, but a failure here (e.g. an older
+    // deployment without pet-status.json) must not block refreshing
+    // the shelter data itself. On failure the previously saved pet
+    // copy and state are kept untouched and the failure is disclosed
+    // below — never presented as refreshed.
+    let petRes = null;
+    let petParsed = null;
+    let petNote = "";
+    if (!SHELTERS_ONLY) {
+      try {
+        petRes = await fetchFresh(plan.pet);
+        petParsed = parsePetStatusOverlay(await petRes.clone().json());
+      } catch (e) {
+        petRes = null;
+        petParsed = null;
+        petNote =
+          `（ペット同行データは更新できませんでした: ${e.message}。` +
+          "保存済みのペット同行データは変更していません）";
+      }
+    }
+    // All validated: now replace the on-device caches.
+    let saved = false;
+    if ("caches" in window) {
+      try {
+        const dataCache = await caches.open(DATA_CACHE);
+        await dataCache.put(plan.manifest, manifestRes);
+        await dataCache.put(plan.prefecture, prefRes);
+        if (petRes) await dataCache.put(plan.pet, petRes);
+        saved = true;
+      } catch {
+        saved = false; // disclosed below; in-memory data is still new
+      }
+    }
+    loaded = { code: pref.code, prefecture, records, skipped, retrievedAt };
+    if (petParsed) {
+      petData = {
+        state: "ready",
+        records: petParsed.records,
+        coverage: petParsed.coverage,
+      };
+      showPetCoverage();
+    }
+    applyManifest(manifest);
+    showLoadedFreshness(loaded);
+    els.results.replaceChildren();
+    clearSchematicMap();
+    setStatus(els.resultsSummary, "データを更新しました。検索し直してください。");
+    const when = new Date().toLocaleString("ja-JP");
+    const skippedNote = skipped > 0 ? `（形式不正のため除外した行: ${skipped}件）` : "";
+    setStatus(
+      els.dataStatus,
+      `${pref.name}: ${records.length.toLocaleString("ja-JP")}件（${when}に更新）${skippedNote}`,
+    );
+    setStatus(
+      els.refreshStatus,
+      saved
+        ? `最新データに更新し、端末の保存も置き換えました（${when}）。他の都道府県の保存済みデータは更新されていません。${swNote}${petNote}`
+        : `最新データを取得しましたが、端末への保存に失敗しました（${when}）。オフラインでは古い保存データが使われる可能性があります。${swNote}${petNote}`,
+      !saved,
+    );
+  } catch (e) {
+    setStatus(
+      els.refreshStatus,
+      `更新できませんでした: ${e.message}。端末に保存済みのデータは変更していません。`,
+      true,
+    );
+  } finally {
+    els.refreshData.disabled = false;
+  }
+}
+
+function renderPetLine(hit) {
+  const pet = document.createElement("p");
+  pet.className = "result-pet";
+  const petInfo = hit.pet ?? { status: "unknown", dataAvailable: false };
+  const label = petStatusLabel(petInfo.status);
+  if (petInfo.status === "allowed" || petInfo.status === "not-allowed") {
+    // Sourced status: always show the official source + the date it
+    // was verified, plus any scope/conditions note, so the user can
+    // judge freshness and applicability (e.g. 風水害時のみ).
+    const scope = petScopeLabel(petInfo);
+    pet.append(
+      document.createTextNode(
+        `ペット同行: ${label}${scope ? `（${scope}）` : ""}（出典: `,
+      ),
+    );
+    const link = document.createElement("a");
+    link.href = petInfo.source.url;
+    link.rel = "noopener";
+    link.textContent = petInfo.source.name;
+    pet.append(link);
+    pet.append(
+      document.createTextNode(
+        `、取得日: ${String(petInfo.source.retrievedAt).slice(0, 10)}）` +
+          (petInfo.note ? ` ${petInfo.note}` : ""),
+      ),
+    );
+  } else if (petInfo.dataAvailable) {
+    pet.textContent =
+      "ペット同行: 不明（公式出典のある情報が未収録です。不可という意味ではありません。自治体にご確認ください）";
+  } else {
+    pet.textContent =
+      "ペット同行: 不明（ペット同行データを取得できませんでした。不可という意味ではありません）";
+  }
+  return pet;
+}
+
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgEl(name, attrs, text) {
+  const el = document.createElementNS(SVG_NS, name);
+  for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+/**
+ * Draw the offline schematic relative-position map （模式図）.
+ * Purely local SVG from logic.js projection: no external map tiles,
+ * no roads/terrain/routes. Marker numbers match the result list.
+ * A drawing failure must not hide the list, so it is disclosed in
+ * the note area instead of throwing (fail-closed, never a guessed
+ * position).
+ */
+function renderSchematicMap(hits, center) {
+  clearSchematicMap();
+  let map;
+  try {
+    map = projectSchematicMap(center, hits);
+  } catch (e) {
+    els.schematicMap.hidden = false;
+    setStatus(
+      els.schematicMapNote,
+      `模式図を表示できませんでした: ${e.message}。下の一覧で方角・距離を確認してください。`,
+      true,
+    );
+    return;
+  }
+  const size = 320;
+  const mid = size / 2;
+  const outer = 128;
+  const svg = svgEl("svg", {
+    class: "schematic-map-svg",
+    viewBox: `0 0 ${size} ${size}`,
+    role: "img",
+    "aria-label":
+      `避難場所の相対位置の模式図。中心が検索地点、上が北、` +
+      `外側の円は直線距離${formatDistance(map.scaleKm)}。` +
+      `番号付きマーカー${map.points.length}か所（検索結果${hits.length}件）が` +
+      `下の一覧の順番に対応します。道路や地形は表示されません。` +
+      `方角と距離は「模式図のテキスト表示」でも確認できます。`,
+  });
+  // North indicator (north is up by construction).
+  svg.append(
+    svgEl("text", { class: "north-label", x: mid, y: 16, "text-anchor": "middle" }, "北"),
+    svgEl("path", {
+      class: "axis",
+      d: `M ${mid} 20 L ${mid - 5} 30 L ${mid + 5} 30 Z`,
+      fill: "currentColor",
+    }),
+  );
+  for (const ring of map.rings) {
+    const r = outer * ring.radiusFraction;
+    svg.append(
+      svgEl("circle", { class: "ring", cx: mid, cy: mid, r }),
+      svgEl(
+        "text",
+        { class: "ring-label", x: mid + 4, y: mid - r + 12 },
+        formatDistance(ring.distanceKm),
+      ),
+    );
+  }
+  svg.append(
+    svgEl("line", { class: "axis", x1: mid - outer, y1: mid, x2: mid + outer, y2: mid }),
+    svgEl("line", { class: "axis", x1: mid, y1: mid - outer, x2: mid, y2: mid + outer }),
+  );
+  // Centre marker first, as a ring under the shelter markers: a
+  // shelter at (nearly) the search point must not be covered by it,
+  // and the offset label still identifies the centre.
+  svg.append(
+    svgEl("circle", { class: "center-marker", cx: mid, cy: mid, r: 7 }),
+  );
+  // Draw far-to-near so nearer markers (the ones the reader acts
+  // on first) stay on top instead of being covered by far ones.
+  const drawOrder = [...map.points].sort(
+    (a, b) => b.distanceKm - a.distanceKm,
+  );
+  for (const point of drawOrder) {
+    const cx = mid + point.x * outer;
+    const cy = mid + point.y * outer;
+    const label = point.indices.join("・");
+    const radius = Math.max(11, 6 + label.length * 4);
+    const title = svgEl(
+      "title", {},
+      `${label}. ${point.names.join("、")}（${point.directionLabel}、直線距離 ${formatDistance(point.distanceKm)}${point.clamped ? "。模式図では縁に寄せて表示" : ""}）`,
+    );
+    const circle = svgEl("circle", {
+      class: point.clamped ? "marker clamped" : "marker",
+      cx, cy, r: radius,
+    });
+    circle.append(title);
+    svg.append(
+      circle,
+      svgEl(
+        "text",
+        {
+          class: point.clamped ? "marker-label clamped" : "marker-label",
+          x: cx, y: cy + 4, "text-anchor": "middle",
+        },
+        label,
+      ),
+    );
+  }
+  // Centre label last (offset from the ring) so it stays readable
+  // even when a same-coordinate marker sits on the centre.
+  svg.append(
+    svgEl(
+      "text",
+      { class: "center-label", x: mid + 10, y: mid + 16 },
+      "検索地点",
+    ),
+  );
+  els.schematicMapSvg.append(svg);
+
+  for (const line of formatSchematicMapText(map)) {
+    const li = document.createElement("li");
+    li.textContent = line.replace(/^\d+\.\s*/, "");
+    els.schematicMapText.append(li);
+  }
+  const notes = [
+    `外側の円は直線距離${formatDistance(map.scaleKm)}です。番号は下の一覧の順番に対応します。`,
+  ];
+  const clampedCount = map.entries.filter((e) => e.clamped).length;
+  if (clampedCount > 0) {
+    notes.push(
+      `遠い${clampedCount}件は近くの場所を見やすくするため模式図の縁に寄せて表示しています（破線マーカー）。実際の直線距離は一覧・テキスト表示の値です。`,
+    );
+  }
+  if (map.excluded.length > 0) {
+    notes.push(
+      `座標が不正な${map.excluded.length}件（番号: ${map.excluded.map((e) => e.index).join("、")}）は模式図に表示していません。一覧の情報で確認してください。`,
+    );
+  }
+  const merged = map.points.filter((point) => point.indices.length > 1);
+  if (merged.length > 0) {
+    notes.push(
+      `同じ座標の場所は1つのマーカーに番号を併記しています（${merged.map((point) => point.indices.join("・")).join("、")}）。`,
+    );
+  }
+  setStatus(els.schematicMapNote, notes.join(" "));
+  els.schematicMap.hidden = false;
+}
+
+function renderResults(hits, prefName, disasterTypeId, petOnly = false, center = null) {
+  els.results.replaceChildren();
+  clearSchematicMap();
+  const typeLabel = DISASTER_TYPES.find((t) => t.id === disasterTypeId)?.label;
+  const baseScope = typeLabel
+    ? `${prefName}・${typeLabel}に指定された指定緊急避難場所`
+    : `${prefName}の指定緊急避難場所・指定避難所`;
+  const scope = petOnly ? `${baseScope}のうち公式出典でペット同行可と確認できた場所` : baseScope;
+  if (hits.length === 0) {
+    setStatus(
+      els.resultsSummary,
+      petOnly
+        ? `${scope}は見つかりませんでした。ペット同行データの収録は公式出典のある分だけで網羅的ではないため、ペットと避難できる場所が無いという意味ではありません（不明は不可ではありません）。絞り込みを外すか、自治体の公式情報を確認してください。`
+        : `${scope}で条件に合う場所は見つかりませんでした。安全な場所が無いという意味ではありません。災害種別や都道府県を変えて検索し、自治体の公式情報も確認してください。`,
+      true,
+    );
+    return;
+  }
+  setStatus(
+    els.resultsSummary,
+    `${scope}から近い順に${hits.length}件を表示しています（直線距離。実際の避難経路・開設状況は自治体の公式情報を確認してください）。`,
+  );
+  hits.forEach((hit, i) => {
+    const li = document.createElement("li");
+
+    const title = document.createElement("p");
+    title.className = "result-title";
+    const badge = document.createElement("span");
+    badge.className = `badge ${hit.kind}`;
+    badge.textContent = hit.kindLabel;
+    // Explicit number matching the schematic-map marker.
+    title.append(
+      document.createTextNode(`${i + 1}. `),
+      badge,
+      document.createTextNode(` ${hit.name}`),
+    );
+
+    const meta = document.createElement("p");
+    meta.className = "result-meta";
+    const types =
+      hit.kind === "emergency" && hit.disasterTypes.length > 0
+        ? `指定災害種別: ${hit.disasterTypes.map((t) => t.label).join("、")} / `
+        : "";
+    meta.textContent =
+      `${formatDistance(hit.distanceKm)} / ${hit.address || "住所不明"}` +
+      `${hit.municipality ? `（${hit.municipality}）` : ""} / ${types}` +
+      `座標 ${hit.lat.toFixed(6)}, ${hit.lon.toFixed(6)}`;
+
+    li.append(title, meta);
+    if (!SHELTERS_ONLY) li.append(renderPetLine(hit));
+    els.results.append(li);
+  });
+  if (center) renderSchematicMap(hits, center);
+}
+
+async function onSearch() {
+  setStatus(els.searchStatus, "");
+  const coords = parseCoordinateInput(els.lat.value, els.lon.value);
+  if (!coords) {
+    setStatus(
+      els.searchStatus,
+      "緯度・経度を正しく入力してください（「現在地を取得する」でも入力できます）。座標は端末の外に送信されません。",
+      true,
+    );
+    return;
+  }
+  const generation = searchGeneration;
+  const petOnly = !SHELTERS_ONLY && !!els.petOnly?.checked;
+  const inputSnapshot = [
+    els.lat.value, els.lon.value, els.prefecture.value,
+    els.disasterType.value, String(petOnly), els.limit.value,
+  ].join("|");
+  const superseded = () =>
+    generation !== searchGeneration ||
+    inputSnapshot !==
+      [
+        els.lat.value, els.lon.value, els.prefecture.value,
+        els.disasterType.value, String(!SHELTERS_ONLY && !!els.petOnly?.checked), els.limit.value,
+      ].join("|");
+  try {
+    const data = await loadPrefectureData();
+    if (petOnly) {
+      // The pet-only filter must fail closed on a missing overlay,
+      // so wait for the (timeout-bounded, deduped) load/retry.
+      if (petData.state !== "ready") await loadPetData();
+    } else if (!SHELTERS_ONLY && petData.state !== "ready") {
+      // Without the filter the overlay must not block shelter
+      // search: retry in the background (e.g. the user came back
+      // online) and show 不明 for this search; the next search
+      // picks up the overlay once it arrives.
+      loadPetData();
+    }
+    if (superseded()) {
+      setStatus(
+        els.searchStatus,
+        "入力が変わったため、前の入力での検索結果は表示しません。検索し直してください。",
+        true,
+      );
+      return;
+    }
+    const hits = searchRecords(data.records, {
+      lat: coords.lat,
+      lon: coords.lon,
+      disasterType: els.disasterType.value || undefined,
+      limit: Number(els.limit.value),
+      petAccompanied: petOnly,
+      petRecords: petData.state === "ready" ? petData.records : null,
+    });
+    renderResults(hits, data.prefecture, els.disasterType.value, petOnly, coords);
+    if (!SHELTERS_ONLY && !petOnly && petData.state !== "ready") {
+      setStatus(
+        els.searchStatus,
+        "ペット同行データはまだ取得できていないため、各結果のペット同行は「不明」と表示しています（不可ではありません）。",
+      );
+    }
+  } catch (e) {
+    setStatus(
+      els.searchStatus,
+      `検索できませんでした: ${e.message}。オフラインの場合は、その都道府県のデータが端末に保存されているか確認してください。`,
+      true,
+    );
+  }
+}
+
+function onGeolocate() {
+  if (!("geolocation" in navigator)) {
+    setStatus(els.geoStatus, "このブラウザは現在地取得に対応していません。緯度・経度を手入力してください。", true);
+    return;
+  }
+  setStatus(els.geoStatus, "現在地を取得しています…（端末の外には送信されません）");
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      els.lat.value = position.coords.latitude.toFixed(6);
+      els.lon.value = position.coords.longitude.toFixed(6);
+      invalidateSearchResults();
+      invalidateHazardResults();
+      const accuracy = Number.isFinite(position.coords.accuracy)
+        ? `（精度 約${Math.round(position.coords.accuracy)}m）`
+        : "";
+      setStatus(els.geoStatus, `現在地を入力しました${accuracy}。都道府県が合っているか確認して検索してください。`);
+    },
+    (error) => {
+      const reasons = {
+        1: "位置情報の許可がありません。ブラウザの設定で許可するか、緯度・経度を手入力してください。",
+        2: "現在地を取得できませんでした。緯度・経度を手入力してください。",
+        3: "現在地取得がタイムアウトしました。もう一度試すか、緯度・経度を手入力してください。",
+      };
+      setStatus(els.geoStatus, reasons[error.code] ?? "現在地を取得できませんでした。緯度・経度を手入力してください。", true);
+    },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 },
+  );
+}
+
+
+/** Fill lat/lon from a chosen geocode candidate and disclose the match. */
+function applyGeocodeCandidate(candidate, retrievedAt, generation) {
+  if (generation !== undefined && generation !== geocodeGeneration) {
+    setStatus(
+      els.geocodeStatus,
+      "住所入力が変わったため、前の候補は適用しません。検索し直してください。",
+      true,
+    );
+    return;
+  }
+  els.lat.value = candidate.lat.toFixed(6);
+  els.lon.value = candidate.lon.toFixed(6);
+  invalidateSearchResults();
+  invalidateHazardResults();
+  els.geocodeCandidates.replaceChildren();
+  // Switch the dataset to the matched prefecture when the title names
+  // it, so the search does not silently run against the wrong
+  // prefecture's data; disclose the switch either way.
+  const pref = prefectureForTitle(candidate.title);
+  let prefNote;
+  if (pref && els.prefecture.value !== pref.code) {
+    els.prefecture.value = pref.code;
+    // Deliberately NOT persisted: this prefecture was derived from
+    // the typed address, and the UI promises address/results are
+    // not saved. Only a prefecture the user picks themselves is
+    // remembered (see the change listener in init).
+    prefNote =
+      `検索対象の都道府県を${pref.name}に切り替えました` +
+      "（住所から推定したため、この切り替えは端末に保存しません）。";
+    if (loaded && loaded.code !== pref.code) {
+      setStatus(els.dataStatus, `${pref.name}のデータはまだ読み込まれていません。`);
+    }
+  } else if (pref) {
+    prefNote = `検索対象は${pref.name}です。`;
+  } else {
+    prefNote = "都道府県が候補名から分からないため、検索対象の都道府県が合っているか確認してください。";
+  }
+  setStatus(
+    els.geocodeStatus,
+    `「${candidate.title}」の座標を入力しました。${prefNote}` +
+    `出典: ${CSIS_GEOCODING_SOURCE_NAME} https://geocode.csis.u-tokyo.ac.jp/ / 取得時刻: ${retrievedAt}。` +
+    "住所や結果は端末に保存していません。検索ボタンを押してください。",
+  );
+}
+
+/**
+ * Address geocoding: one of the PWA's two external requests (the
+ * other is the hazard-tile fetch), sent only on this explicit
+ * button press (online only), with cache:"no-store" so the address
+ * query is not kept in the browser HTTP cache. Ambiguous candidates
+ * are shown for the user to pick — never auto-adopted (logic.js
+ * mirrors core's fail-closed selection). Failures keep the
+ * existing lat/lon.
+ */
+async function onGeocode() {
+  const query = els.address.value.trim();
+  els.geocodeCandidates.replaceChildren();
+  if (!query) {
+    setStatus(els.geocodeStatus, "住所を入力してください（都道府県から詳しく指定すると候補が絞れます）。", true);
+    return;
+  }
+  if (query.length > 200) {
+    setStatus(els.geocodeStatus, "住所が長すぎます（200文字まで）。", true);
+    return;
+  }
+  if (!navigator.onLine) {
+    setStatus(
+      els.geocodeStatus,
+      "オフラインのため住所検索は使えません。現在地取得か緯度・経度の手入力を使ってください（どちらも端末の外に送信されません）。",
+      true,
+    );
+    return;
+  }
+  const generation = geocodeGeneration;
+  els.geocode.disabled = true;
+  setStatus(els.geocodeStatus, "住所を検索しています…（入力した住所文字列を東京大学CSISへ送信します。CSISシンプルジオコーディング実験を利用）");
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let text;
+    try {
+      const res = await fetch(
+        `${CSIS_GEOCODING_URL}?addr=${encodeURIComponent(query)}&charset=UTF8`,
+        { ...EXTERNAL_FETCH_OPTIONS, signal: controller.signal },
+      );
+      if (!res.ok) throw new Error(`住所検索が失敗しました（HTTP ${res.status}）`);
+      text = await res.text();
+    } finally {
+      clearTimeout(timer);
+    }
+    if (generation !== geocodeGeneration || els.address.value.trim() !== query) {
+      setStatus(
+        els.geocodeStatus,
+        "住所入力が変わったため、前の入力での検索結果は表示しません。検索し直してください。",
+        true,
+      );
+      return;
+    }
+    const retrievedAt = new Date().toISOString();
+    const { candidates, selection, caution } = parseGeocodeResponse(text, query);
+    if (selection.kind !== "ambiguous") {
+      applyGeocodeCandidate(selection.candidate, retrievedAt, generation);
+      return;
+    }
+    // Ambiguous: show candidates (capped) for an explicit user pick.
+    const shown = candidates.slice(0, 10);
+    setStatus(
+      els.geocodeStatus,
+      `候補が${candidates.length}件あり一意に決まらないため、勝手に選ばず表示します。` +
+      (caution ? `${caution} ` : "") +
+      `当てはまる候補を選んでください${candidates.length > shown.length ? `（先頭${shown.length}件のみ表示。都道府県から詳しく指定すると絞れます）` : ""}。` +
+      `出典: ${CSIS_GEOCODING_SOURCE_NAME} https://geocode.csis.u-tokyo.ac.jp/ / 取得時刻: ${retrievedAt}`,
+      true,
+    );
+    for (const candidate of shown) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = `${candidate.title}（${candidate.lat.toFixed(6)}, ${candidate.lon.toFixed(6)}）`;
+      button.addEventListener("click", () =>
+        applyGeocodeCandidate(candidate, retrievedAt, generation),
+      );
+      els.geocodeCandidates.append(button);
+    }
+  } catch (e) {
+    setStatus(
+      els.geocodeStatus,
+      `住所検索できませんでした: ${e.name === "AbortError" ? "タイムアウトしました（10秒）" : e.message}。` +
+      "緯度・経度の入力は変更していません。現在地取得か手入力も使えます。",
+      true,
+    );
+  } finally {
+    els.geocode.disabled = false;
+  }
+}
+
+/**
+ * Read one pixel from a hazard tile PNG via canvas. The tile must be
+ * exactly 256x256 (core parity: never rescale or read at wrong
+ * coordinates). Canvas may alter RGB of semi-transparent pixels
+ * (premultiplied alpha), so — as in core — legend interpretation is
+ * only applied to opaque pixels, whose color canvas preserves
+ * exactly; semi-transparent pixels only count as "colored".
+ */
+async function hazardLayerResult(layer, tile) {
+  const url = hazardTileUrl(layer, tile);
+  if (!url) return { layer, status: "error" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(url, {
+      ...EXTERNAL_FETCH_OPTIONS,
+      signal: controller.signal,
+    });
+    if (res.status === 404) return { layer, status: "no-tile" };
+    if (!res.ok) return { layer, status: "error" };
+    const bitmap = await createImageBitmap(await res.blob());
+    try {
+      if (bitmap.width !== HAZARD_TILE_SIZE_PX ||
+          bitmap.height !== HAZARD_TILE_SIZE_PX) {
+        return { layer, status: "error" };
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = HAZARD_TILE_SIZE_PX;
+      canvas.height = HAZARD_TILE_SIZE_PX;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return { layer, status: "error" };
+      ctx.drawImage(bitmap, 0, 0);
+      const [r, g, b, a] = ctx.getImageData(tile.pixelX, tile.pixelY, 1, 1).data;
+      if (a === 0) return { layer, status: "not-colored" };
+      const rgba = { r, g, b, a };
+      return {
+        layer,
+        status: "colored",
+        rgba,
+        depthBand: inundationDepthBandForPixel(layer.id, rgba),
+        landslideZone: landslideZoneForPixel(layer.id, rgba),
+      };
+    } finally {
+      bitmap.close?.();
+    }
+  } catch {
+    return { layer, status: "error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Hazard coloring for the entered coordinate: online only, explicit
+ * button press only. Sends tile z/x/y (approximate area) to the
+ * Hazard Map Portal; the exact coordinate/pixel stays on device and
+ * nothing is stored. Every layer reports independently and
+ * fail-closed — no layer is ever presented as "safe".
+ */
+async function onHazard() {
+  els.hazardResults.replaceChildren();
+  const coords = parseCoordinateInput(els.lat.value, els.lon.value);
+  if (!coords) {
+    setStatus(
+      els.hazardStatus,
+      "緯度・経度を正しく入力してください（「現在地を取得する」や住所検索でも入力できます）。",
+      true,
+    );
+    return;
+  }
+  if (!navigator.onLine) {
+    setStatus(
+      els.hazardStatus,
+      "オフラインのためハザード着色は確認できません（不明です。安全を意味しません）。避難場所検索は保存済みデータで使えます。",
+      true,
+    );
+    return;
+  }
+  const tile = hazardTilePixelForLatLon(coords.lat, coords.lon);
+  if (!tile) {
+    setStatus(els.hazardStatus, "この座標はハザードタイルの範囲外です（不明です）。", true);
+    return;
+  }
+  const generation = hazardGeneration;
+  const targetNote =
+    `対象座標: ${coords.lat.toFixed(6)}, ${coords.lon.toFixed(6)}` +
+    `（タイル z${tile.zoom}/${tile.tileX}/${tile.tileY}）`;
+  els.hazard.disabled = true;
+  setStatus(
+    els.hazardStatus,
+    `ハザード着色を確認しています…（タイル座標をおおよその位置として国土地理院のハザードマップポータルへ送信します）${targetNote}`,
+  );
+  try {
+    const includeLandslide = els.includeLandslide.checked === true;
+    const results = await Promise.all(
+      hazardLayersFor(includeLandslide).map((layer) =>
+        hazardLayerResult(layer, tile),
+      ),
+    );
+    if (generation !== hazardGeneration) {
+      els.hazardResults.replaceChildren();
+      setStatus(
+        els.hazardStatus,
+        "座標が変わったため、前の座標でのハザード着色結果は表示しません。確認し直してください。",
+        true,
+      );
+      return;
+    }
+    const retrievedAt = new Date().toISOString();
+    for (const result of results) {
+      const li = document.createElement("li");
+      li.textContent = `${result.layer.labelJa}: ${hazardResultLabel(result)}`;
+      els.hazardResults.append(li);
+    }
+    const failed = results.filter((r) => r.status === "error").length;
+    setStatus(
+      els.hazardStatus,
+      `${targetNote}。出典: ${HAZARD_SOURCE_NAME} / 取得時刻: ${retrievedAt}。${HAZARD_DISCLAIMER}` +
+      landslideNoticeForLayers(results.map((r) => r.layer.id), includeLandslide) +
+      (failed > 0 ? ` ${failed}件のレイヤーは取得に失敗しました（不明です）。` : "") +
+      "結果は端末に保存していません。",
+      failed === results.length,
+    );
+  } finally {
+    els.hazard.disabled = false;
+  }
+}
+
+function init() {
+  for (const pref of PREFECTURES) {
+    const option = document.createElement("option");
+    option.value = pref.code;
+    option.textContent = pref.name;
+    els.prefecture.append(option);
+  }
+  for (const type of DISASTER_TYPES) {
+    const option = document.createElement("option");
+    option.value = type.id;
+    option.textContent = `${type.label}に指定された指定緊急避難場所のみ`;
+    els.disasterType.append(option);
+  }
+
+  // Remember only the prefecture / disaster-type choice, never coordinates.
+  try {
+    const savedPref = localStorage.getItem(PREF_KEY);
+    if (PREFECTURES.some((p) => p.code === savedPref)) els.prefecture.value = savedPref;
+    const savedType = localStorage.getItem(TYPE_KEY);
+    if (DISASTER_TYPES.some((t) => t.id === savedType)) els.disasterType.value = savedType;
+  } catch {
+    // Storage unavailable (private mode etc.) — the app still works.
+  }
+
+  els.prefecture.addEventListener("change", () => {
+    // Only a prefecture the user picks themselves is remembered;
+    // the geocode-derived switch in applyGeocodeCandidate is not.
+    try { localStorage.setItem(PREF_KEY, els.prefecture.value); } catch { /* ignore */ }
+    invalidateSearchResults();
+    if (loaded && loaded.code !== els.prefecture.value) {
+      setStatus(els.dataStatus, `${selectedPrefecture().name}のデータはまだ読み込まれていません。`);
+    }
+  });
+  els.disasterType.addEventListener("change", () => {
+    try { localStorage.setItem(TYPE_KEY, els.disasterType.value); } catch { /* ignore */ }
+    invalidateSearchResults();
+  });
+  els.petOnly?.addEventListener("change", invalidateSearchResults);
+  els.limit.addEventListener("change", invalidateSearchResults);
+  els.limit.addEventListener("input", invalidateSearchResults);
+  for (const coordInput of [els.lat, els.lon]) {
+    coordInput.addEventListener("input", () => {
+      invalidateSearchResults();
+      invalidateHazardResults();
+    });
+  }
+  els.address?.addEventListener("input", invalidateGeocodeCandidates);
+  els.loadData.addEventListener("click", () => {
+    loadPrefectureData().catch((e) =>
+      setStatus(els.dataStatus, `データを読み込めませんでした: ${e.message}`, true),
+    );
+  });
+  els.refreshData.addEventListener("click", onForceRefresh);
+  els.geolocate.addEventListener("click", onGeolocate);
+  els.geocode?.addEventListener("click", onGeocode);
+  els.hazard?.addEventListener("click", onHazard);
+  els.includeLandslide?.addEventListener("change", invalidateHazardResults);
+  els.search.addEventListener("click", onSearch);
+
+  window.addEventListener("online", updateNetStatus);
+  window.addEventListener("offline", updateNetStatus);
+  updateNetStatus();
+  loadManifest();
+  if (!SHELTERS_ONLY) loadPetData();
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("service-worker.js").catch(() => {
+      setStatus(
+        els.netStatus,
+        "オフライン用Service Workerを登録できませんでした（HTTPSまたはlocalhostで開いてください）。オンライン検索は使えます。",
+        true,
+      );
+    });
+  }
+}
+
+init();
