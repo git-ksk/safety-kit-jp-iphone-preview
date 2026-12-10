@@ -16,7 +16,7 @@
 <body>
   <header>
     <h1>避難場所検索（オフライン対応）</h1>
-    <p><strong>iPhone動作確認用の試験版です。災害時は自治体の公式情報をご確認ください。</strong></p>
+    <p><strong>iPhone動作確認用の試験版です（PR #18）。災害時は自治体の公式情報をご確認ください。</strong></p>
     <p class="lead">
       近くの指定緊急避難場所・指定避難所を検索します。一度読み込んだ都道府県の
       データはこの端末に保存され、通信が落ちても検索できます。
@@ -30,8 +30,30 @@
     <section aria-labelledby="search-heading">
       <h2 id="search-heading">検索</h2>
 
+      <h3>1. 探す場所を指定</h3>
+      <button id="geolocate" type="button">現在地を取得して探す</button>
+      <p id="geo-status" class="status" role="status"></p>
+
+
+      <details class="search-details">
+        <summary>緯度・経度を手入力（詳細）</summary>
+        <div class="coords">
+          <div>
+            <label for="lat">緯度</label>
+            <input id="lat" inputmode="decimal" autocomplete="off" placeholder="例: 35.4657">
+          </div>
+          <div>
+            <label for="lon">経度</label>
+            <input id="lon" inputmode="decimal" autocomplete="off" placeholder="例: 139.6223">
+          </div>
+        </div>
+      </details>
+
+      <h3>2. 都道府県を選んで検索</h3>
       <label for="prefecture">都道府県（検索するデータ）</label>
-      <select id="prefecture"></select>
+      <select id="prefecture" required>
+        <option value="">都道府県を選択</option>
+      </select>
       <p class="note">
         検索対象は選択した都道府県のデータだけです。県境の近くでは、隣の
         都道府県にある避難場所は表示されません。必要に応じて都道府県を
@@ -58,20 +80,6 @@
         表示します。指定避難所は災害種別ごとに指定されていないため除外されます
         （例: 津波のときに通常の避難所へ向かうのは危険なため）。
       </p>
-
-
-      <div class="coords">
-        <div>
-          <label for="lat">緯度</label>
-          <input id="lat" inputmode="decimal" autocomplete="off" placeholder="例: 35.4657">
-        </div>
-        <div>
-          <label for="lon">経度</label>
-          <input id="lon" inputmode="decimal" autocomplete="off" placeholder="例: 139.6223">
-        </div>
-      </div>
-      <button id="geolocate" type="button">現在地を取得する</button>
-      <p id="geo-status" class="status" role="status"></p>
 
 
       <label for="limit">表示件数</label>
